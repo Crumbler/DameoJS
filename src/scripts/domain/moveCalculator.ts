@@ -3,7 +3,93 @@ import { PieceInfo, Wall, WallCell } from 'domain/piece';
 import { BoardInfo } from 'domain/board';
 import { RVector2, Vector2 } from 'math/Vector2';
 
+/**
+ * A single possible jump of a king: the enemy it takes and the square the
+ * king lands on, directly behind that enemy.
+ */
+interface KingJump {
+  readonly enemy: PieceInfo;
+  readonly landing: Vector2;
+}
+
+/**
+ * One way a king's capture chain can continue after a jump. The king either
+ * jumps straight ahead over the piece blocking its current line, or it turns
+ * 90 degrees somewhere along that line and jumps perpendicular to it.
+ */
+interface KingContinuation extends KingJump {
+  /**
+   * The square where the king turns 90 degrees before jumping, or null when
+   * it jumps straight ahead. Turning squares become waypoints of Move.path.
+   */
+  readonly corner: Vector2 | null;
+
+  /** Direction of this jump. The king's next slide follows it. */
+  readonly direction: RVector2;
+}
+
+/**
+ * Move generation for Dameo.
+ *
+ * This class answers three questions about a single piece on a board:
+ *
+ * - calculateMoves:       its quiet (non-capturing) moves
+ * - calculateAttackMoves: its capture chains
+ * - hasAttackMoves:       whether it can capture at all
+ *
+ * Board conventions (see Board and Piece):
+ *
+ * - Squares are addressed as (x, y), with y = 0 at the top of the board.
+ *   White marches towards y = 0, red towards y = 7.
+ * - board.getCell() returns null for an empty square, WallCell for a square
+ *   outside the board, and the PieceInfo on it otherwise.
+ *
+ * Rules implemented here:
+ *
+ * Quiet moves:
+ *
+ * - A pawn moves one square straight or diagonally forward. Dameo's "linear
+ *   movement": it may instead jump over an unbroken line of friendly pawns
+ *   standing in that direction and land on the first empty square behind
+ *   them. Friendly kings, enemies and the edge of the board all block.
+ * - A king moves like a chess queen: any number of empty squares along any
+ *   of the eight straight or diagonal lines. Kings never jump pieces.
+ *
+ * Captures (all captures are orthogonal - along ranks and files only):
+ *
+ * - A pawn captures an orthogonally adjacent enemy by a short jump over it,
+ *   landing on the square directly behind. Jumps chain in any orthogonal
+ *   direction, and no enemy may be jumped twice in one chain.
+ * - A king captures by a long jump: it slides along an orthogonal line over
+ *   empty squares and jumps a single enemy, landing directly behind it.
+ * - A capture chain must continue while any capture is available:
+ *   - a pawn continues from wherever it landed;
+ *   - a king may additionally keep sliding forward along the direction of
+ *     its last jump and turn 90 degrees from any square it passes. It can
+ *     never turn back - the square right behind it holds the piece it just
+ *     captured. It may only end its chain when no further capture exists
+ *     anywhere along the whole remainder of the line, and it may then stop
+ *     on any square of that line, the landing square included.
+ *
+ * Move.path convention (the UI draws it as the piece's trajectory):
+ *
+ * - path[0] is the origin, the last point is the final destination.
+ * - Pawn chains list every square the pawn lands on.
+ * - King chains list only the squares where the king turns 90 degrees plus
+ *   its final square. Straight segments between two path points may span
+ *   several squares with a captured piece somewhere in between.
+ * - The mover's origin square counts as empty during a capture chain (the
+ *   piece has left it), so a chain may cross it or end on it.
+ *
+ * Turn-level rules such as "capturing is mandatory" and "play the longest
+ * chain" live in Game, which drives this class through hasAttackMoves and
+ * calculateAttackMoves.
+ */
 export class MoveCalculator {
+  /**
+   * The four orthogonal directions. All captures are orthogonal, and this
+   * order decides the order in which moves are generated.
+   */
   private static readonly cardinalDirections: ReadonlyArray<RVector2> = [
     new Vector2(0, 1),
     new Vector2(1, 0),
@@ -11,6 +97,10 @@ export class MoveCalculator {
     new Vector2(-1, 0),
   ];
 
+  /**
+   * All eight directions a king can quietly move in. The order decides the
+   * order in which moves are generated: orthogonal first, then diagonal.
+   */
   private static readonly allDirections: ReadonlyArray<RVector2> = [
     new Vector2(0, 1),
     new Vector2(1, 0),
@@ -22,95 +112,13 @@ export class MoveCalculator {
     new Vector2(-1, -1),
   ];
 
-  /**
-   * Find a non-capturing move for a pawn in a certain direction
-   */
-  private static getPawnMoveInDirection(
-    board: BoardInfo,
-    piece: PieceInfo,
-    dV: RVector2,
-  ): Move | null {
-    const pos = piece.pos;
-
-    pos.add(dV);
-
-    let cell = board.getCell(pos);
-
-    while (
-      cell !== null &&
-      cell !== WallCell &&
-      cell.isWhite === piece.isWhite &&
-      !cell.isPromoted
-    ) {
-      pos.add(dV);
-      cell = board.getCell(pos);
-    }
-
-    if (cell === null) {
-      return new Move([piece.pos, pos]);
-    }
-
-    return null;
-  }
+  // -----------------------------------------------------------------------
+  // Public API
+  // -----------------------------------------------------------------------
 
   /**
-   * Adds the moves for a pawn
-   */
-  private static addPawnMoves(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-  ) {
-    const dY = piece.isWhite ? -1 : 1;
-    const dV = new Vector2(0, dY);
-
-    for (let dX = -1; dX <= 1; ++dX) {
-      dV.x = dX;
-      const move = this.getPawnMoveInDirection(board, piece, dV);
-      if (move !== null) {
-        moves.push(move);
-      }
-    }
-  }
-
-  private static addKingMovesInDirection(
-    board: BoardInfo,
-    piece: PieceInfo,
-    moves: Move[],
-    dV: RVector2,
-  ) {
-    const piecePos = piece.pos;
-    const pos = piecePos.clone();
-
-    pos.add(dV);
-
-    let cell = board.getCell(pos.x, pos.y);
-
-    while (cell === null) {
-      moves.push(new Move([piecePos, pos.clone()]));
-      pos.add(dV);
-
-      cell = board.getCell(pos);
-    }
-  }
-
-  private static addKingMoves(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-  ) {
-    for (const direction of this.allDirections) {
-      this.addKingMovesInDirection(board, piece, moves, direction);
-    }
-  }
-
-  private static areOpposite(a: RVector2, b: RVector2): boolean {
-    return a.x === -b.x && a.y === -b.y;
-  }
-
-  /**
-   * Calculates all the possible moves for a given piece
-   * @returns Move array if there are any available moves, otherwise null
+   * Calculates all quiet (non-capturing) moves of a piece.
+   * @returns the moves, or null if the piece cannot move anywhere.
    */
   public static calculateMoves(
     board: BoardInfo,
@@ -124,461 +132,12 @@ export class MoveCalculator {
       this.addPawnMoves(board, moves, piece);
     }
 
-    if (moves.length === 0) {
-      return null;
-    }
-
-    return moves;
-  }
-
-  private static addPawnAttackMovesRec(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-    path: Vector2[],
-    toRemove: PieceInfo[],
-    pos: Vector2,
-  ) {
-    let hasFurtherMoves = false;
-
-    for (const direction of this.cardinalDirections) {
-      pos.add(direction);
-
-      const cell1 = board.getCell(pos);
-
-      // If not enemy piece or removed piece skip direction
-      // Due to the way pawns attack we cannot encounter
-      // our own piece here
-      if (
-        cell1 === null ||
-        cell1 === WallCell ||
-        cell1.isWhite === piece.isWhite ||
-        toRemove.includes(cell1)
-      ) {
-        pos.sub(direction);
-        continue;
-      }
-
-      pos.add(direction);
-
-      const cell2 = board.getCell(pos);
-
-      // If not empty cell or self
-      if (cell2 !== null && cell2 !== piece) {
-        pos.sub(direction).sub(direction);
-        continue;
-      }
-
-      hasFurtherMoves = true;
-
-      toRemove.push(cell1);
-      path.push(pos.clone());
-
-      this.addPawnAttackMovesRec(board, moves, piece, path, toRemove, pos);
-
-      path.pop();
-      toRemove.pop();
-
-      pos.sub(direction).sub(direction);
-    }
-
-    if (!hasFurtherMoves) {
-      moves.push(new Move(path.slice(), toRemove.slice()));
-    }
-  }
-
-  private static addPawnAttackMoves(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-  ) {
-    const toRemove: PieceInfo[] = [];
-    const pos = piece.pos;
-    const path: Vector2[] = [pos.clone()];
-
-    for (const direction of this.cardinalDirections) {
-      pos.add(direction);
-      const cell1 = board.getCell(pos);
-
-      // If not enemy piece
-      if (
-        cell1 === null ||
-        cell1 === WallCell ||
-        cell1.isWhite === piece.isWhite
-      ) {
-        pos.sub(direction);
-        continue;
-      }
-
-      pos.add(direction);
-      const cell2 = board.getCell(pos);
-
-      // If not empty cell
-      if (cell2 !== null) {
-        pos.sub(direction).sub(direction);
-        continue;
-      }
-
-      toRemove.push(cell1);
-      path.push(pos.clone());
-
-      this.addPawnAttackMovesRec(board, moves, piece, path, toRemove, pos);
-
-      path.pop();
-      toRemove.pop();
-
-      pos.sub(direction).sub(direction);
-    }
-  }
-
-  private static addKingAttackMovesRec(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-    path: Vector2[],
-    toRemove: PieceInfo[],
-    pos: Vector2,
-    direction: RVector2,
-  ) {
-    if (!this.kingHasAttacksAlongLine(board, toRemove, piece, pos, direction)) {
-      this.kingAddStopsAlongLine(
-        board,
-        moves,
-        piece,
-        path,
-        toRemove,
-        pos,
-        direction,
-      );
-
-      return;
-    }
-
-    let cellsAdvanced = 0;
-
-    let cell1: Wall | PieceInfo | null = null;
-
-    do {
-      for (const dir of this.cardinalDirections) {
-        if (dir === direction || this.areOpposite(dir, direction)) {
-          continue;
-        }
-
-        this.tryAddKingAttackInDirection(
-          board,
-          moves,
-          piece,
-          path,
-          toRemove,
-          pos,
-          dir,
-        );
-      }
-
-      pos.add(direction);
-      ++cellsAdvanced;
-
-      cell1 = board.getCell(pos);
-
-      // Advance while empty cell or
-      // own piece
-    } while (cell1 === null || cell1 === piece);
-
-    // Wall or friendly piece or removed piece
-    if (
-      cell1 === WallCell ||
-      cell1.isWhite === piece.isWhite ||
-      toRemove.includes(cell1)
-    ) {
-      pos.x -= direction.x * cellsAdvanced;
-      pos.y -= direction.y * cellsAdvanced;
-      return;
-    }
-
-    pos.add(direction);
-    ++cellsAdvanced;
-
-    const cell2 = board.getCell(pos);
-
-    // Free cell
-    const hasAttack = cell2 === null || cell2 === piece;
-
-    if (hasAttack) {
-      toRemove.push(cell1);
-
-      this.addKingAttackMovesRec(
-        board,
-        moves,
-        piece,
-        path,
-        toRemove,
-        pos,
-        direction,
-      );
-
-      toRemove.pop();
-    }
-
-    pos.x -= direction.x * cellsAdvanced;
-    pos.y -= direction.y * cellsAdvanced;
-  }
-
-  private static kingHasAttacksAlongLine(
-    board: BoardInfo,
-    toRemove: ReadonlyArray<PieceInfo>,
-    piece: PieceInfo,
-    pos: Vector2,
-    mainDir: RVector2,
-  ): boolean {
-    if (this.kingHasAttackInDirection(
-      board,
-      toRemove,
-      piece,
-      pos,
-      mainDir
-    )) {
-      return true;
-    }
-
-    let cell: Wall | PieceInfo | null = null;
-
-    let cellsAdvanced = 0;
-
-    // While empty cell
-    while (cell === null || cell === piece) {
-      for (const dir of this.cardinalDirections) {
-        if (dir === mainDir || this.areOpposite(dir, mainDir)) {
-          continue;
-        }
-
-        if (this.kingHasAttackInDirection(board, toRemove, piece, pos, dir)) {
-          pos.x -= mainDir.x * cellsAdvanced;
-          pos.y -= mainDir.y * cellsAdvanced;
-
-          return true;
-        }
-      }
-
-      pos.add(mainDir);
-      ++cellsAdvanced;
-      cell = board.getCell(pos);
-    }
-
-    pos.x -= mainDir.x * cellsAdvanced;
-    pos.y -= mainDir.y * cellsAdvanced;
-
-    return false;
-  }
-
-  private static kingHasAttackInDirection(
-    board: BoardInfo,
-    toRemove: ReadonlyArray<PieceInfo>,
-    piece: PieceInfo,
-    pos: Vector2,
-    direction: RVector2,
-  ): boolean {
-    let hasAttack = false;
-    let cellsAdvanced = 0;
-
-    let cell1: Wall | PieceInfo | null = null;
-
-    do {
-      pos.add(direction);
-      ++cellsAdvanced;
-      cell1 = board.getCell(pos);
-
-      // Advance while empty cell or
-      // own piece
-    } while (cell1 === null || cell1 === piece);
-
-    // Wall or friendly piece or removed piece
-    if (
-      cell1 === WallCell ||
-      cell1.isWhite === piece.isWhite ||
-      toRemove.includes(cell1)
-    ) {
-      pos.x -= direction.x * cellsAdvanced;
-      pos.y -= direction.y * cellsAdvanced;
-      return false;
-    }
-
-    pos.add(direction);
-    ++cellsAdvanced;
-    const cell2 = board.getCell(pos);
-
-    // Free cell
-    hasAttack = cell2 === null || cell2 === piece;
-
-    pos.x -= direction.x * cellsAdvanced;
-    pos.y -= direction.y * cellsAdvanced;
-
-    return hasAttack;
-  }
-
-  private static kingAddStopsAlongLine(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-    path: Vector2[],
-    toRemove: ReadonlyArray<PieceInfo>,
-    pos: Vector2,
-    direction: RVector2,
-  ) {
-    let cellsAdvanced = 0;
-
-    let cell = board.getCell(pos);
-
-    do {
-      path.push(pos.clone());
-
-      moves.push(new Move(path.slice(), toRemove.slice()));
-
-      path.pop();
-
-      ++cellsAdvanced;
-      pos.add(direction);
-
-      cell = board.getCell(pos);
-    } while (cell === null || cell === piece);
-
-    pos.x -= direction.x * cellsAdvanced;
-    pos.y -= direction.y * cellsAdvanced;
-  }
-
-  private static tryAddKingAttackInDirection(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-    path: Vector2[],
-    toRemove: PieceInfo[],
-    pos: Vector2,
-    direction: RVector2,
-  ) {
-    let cellsAdvanced = 0;
-
-    let cell1: Wall | PieceInfo | null = null;
-
-    do {
-      pos.add(direction);
-      ++cellsAdvanced;
-
-      cell1 = board.getCell(pos);
-
-      // Advance while empty cell or
-      // own piece
-    } while (cell1 === null || cell1 === piece);
-
-    // Wall or friendly piece
-    // or removed piece
-    if (
-      cell1 === WallCell ||
-      cell1.isWhite === piece.isWhite ||
-      toRemove.includes(cell1)
-    ) {
-      pos.x -= direction.x * cellsAdvanced;
-      pos.y -= direction.y * cellsAdvanced;
-      return;
-    }
-
-    pos.add(direction);
-    ++cellsAdvanced;
-
-    const cell2 = board.getCell(pos);
-
-    // Free cell
-    const hasAttack = cell2 === null || cell2 === piece;
-
-    if (hasAttack) {
-      toRemove.push(cell1);
-
-      const partPos = pos.clone();
-      partPos.x -= direction.x * cellsAdvanced;
-      partPos.y -= direction.y * cellsAdvanced;
-
-      path.push(partPos);
-
-      this.addKingAttackMovesRec(
-        board,
-        moves,
-        piece,
-        path,
-        toRemove,
-        pos,
-        direction,
-      );
-
-      path.pop();
-      toRemove.pop();
-    }
-
-    pos.x -= direction.x * cellsAdvanced;
-    pos.y -= direction.y * cellsAdvanced;
-  }
-
-  private static addKingAttackMoves(
-    board: BoardInfo,
-    moves: Move[],
-    piece: PieceInfo,
-  ) {
-    const toRemove: PieceInfo[] = [];
-    const pos = piece.pos;
-    const path: Vector2[] = [pos.clone()];
-
-    for (const direction of this.cardinalDirections) {
-      let cell1: Wall | null | PieceInfo = null;
-
-      let cellsAdvanced = 0;
-
-      do {
-        ++cellsAdvanced;
-
-        pos.add(direction);
-
-        cell1 = board.getCell(pos);
-      } while (cell1 === null);
-
-      // If not enemy piece
-      if (cell1 === WallCell || cell1.isWhite === piece.isWhite) {
-        pos.x -= direction.x * cellsAdvanced;
-        pos.y -= direction.y * cellsAdvanced;
-        continue;
-      }
-
-      ++cellsAdvanced;
-
-      pos.add(direction);
-
-      const cell2 = board.getCell(pos);
-
-      // If not empty cell
-      if (cell2 !== null) {
-        pos.x -= direction.x * cellsAdvanced;
-        pos.y -= direction.y * cellsAdvanced;
-        continue;
-      }
-
-      toRemove.push(cell1);
-
-      this.addKingAttackMovesRec(
-        board,
-        moves,
-        piece,
-        path,
-        toRemove,
-        pos,
-        direction,
-      );
-
-      toRemove.pop();
-
-      pos.x -= direction.x * cellsAdvanced;
-      pos.y -= direction.y * cellsAdvanced;
-    }
+    return moves.length === 0 ? null : moves;
   }
 
   /**
-   * Calculates all the possible attack moves for a given piece
-   * @returns Move array if there are any available moves, otherwise null
+   * Calculates all capture chains of a piece.
+   * @returns the moves, or null if the piece cannot capture anything.
    */
   public static calculateAttackMoves(
     board: BoardInfo,
@@ -592,77 +151,463 @@ export class MoveCalculator {
       this.addPawnAttackMoves(board, moves, piece);
     }
 
-    if (moves.length === 0) {
+    return moves.length === 0 ? null : moves;
+  }
+
+  /**
+   * Checks whether the piece has at least one capture. Game uses this to
+   * enforce that capturing is mandatory.
+   */
+  public static hasAttackMoves(board: BoardInfo, piece: PieceInfo): boolean {
+    if (piece.isPromoted) {
+      return this.cardinalDirections.some((direction) => {
+        const jump = this.findKingJump(board, piece.pos, direction, piece, []);
+
+        return jump !== null;
+      });
+    }
+
+    return this.cardinalDirections.some((direction) => {
+      const victim = board.getCell(this.step(piece.pos, direction));
+      const landing = board.getCell(this.step(piece.pos, direction, 2));
+
+      return this.isCapturable(victim, piece, []) &&
+        this.isFreeForLanding(landing, piece);
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // Quiet moves
+  // -----------------------------------------------------------------------
+
+  /**
+   * Adds the quiet moves of a pawn: one step into each of its three forward
+   * directions - straight ahead, diagonally left and diagonally right.
+   */
+  private static addPawnMoves(
+    board: BoardInfo,
+    moves: Move[],
+    piece: PieceInfo,
+  ) {
+    // White heads towards y = 0, red towards y = 7.
+    const dy = piece.isWhite ? -1 : 1;
+
+    for (let dx = -1; dx <= 1; ++dx) {
+      const move = this.getPawnMoveInDirection(
+        board,
+        piece,
+        new Vector2(dx, dy),
+      );
+
+      if (move !== null) {
+        moves.push(move);
+      }
+    }
+  }
+
+  /**
+   * Finds the quiet move of a pawn in a single forward direction.
+   *
+   * Dameo's linear movement: the pawn jumps over the unbroken line of
+   * friendly pawns standing ahead in that direction - kings cannot be
+   * jumped over - and lands on the first square behind them. That square
+   * must be empty; anything else (an enemy, a friendly king or the edge of
+   * the board) blocks the way.
+   *
+   * @returns the move, or null if the direction is blocked.
+   */
+  private static getPawnMoveInDirection(
+    board: BoardInfo,
+    piece: PieceInfo,
+    direction: RVector2,
+  ): Move | null {
+    const origin = piece.pos.clone();
+
+    let target = this.step(origin, direction);
+    let cell = board.getCell(target);
+
+    // Skip over the friendly pawns lined up ahead.
+    while (this.isFriendlyPawn(cell, piece)) {
+      target = this.step(target, direction);
+      cell = board.getCell(target);
+    }
+
+    if (cell !== null) {
       return null;
     }
 
-    return moves;
+    return new Move([origin, target]);
   }
 
-  private static pawnHasAttackMoves(
+  /**
+   * Adds the quiet moves of a king: every empty square it can reach along
+   * each of the eight straight and diagonal lines.
+   */
+  private static addKingMoves(
     board: BoardInfo,
+    moves: Move[],
     piece: PieceInfo,
-  ): boolean {
+  ) {
+    const origin = piece.pos.clone();
+
+    for (const direction of this.allDirections) {
+      let target = this.step(origin, direction);
+
+      while (board.getCell(target) === null) {
+        moves.push(new Move([origin.clone(), target]));
+
+        target = this.step(target, direction);
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Pawn captures
+  // -----------------------------------------------------------------------
+
+  /**
+   * Adds every capture chain of a pawn, found by depth-first search.
+   */
+  private static addPawnAttackMoves(
+    board: BoardInfo,
+    moves: Move[],
+    piece: PieceInfo,
+  ) {
+    const origin = piece.pos.clone();
+
+    this.findPawnAttacks(board, piece, origin, [origin], [], moves);
+  }
+
+  /**
+   * Extends a pawn capture chain that has jumped over the pieces in
+   * `captured` and now stands on `current`.
+   *
+   * The chain continues with a jump over any orthogonally adjacent enemy
+   * that has not been jumped yet, provided the square directly behind it is
+   * empty (the origin counts as empty - the pawn has left it). Once the
+   * chain cannot grow any further it becomes a Move, unless it has not
+   * captured anything at all yet.
+   *
+   * @param path     every landing square of the chain so far, origin first
+   * @param captured every enemy jumped over so far, in jump order
+   */
+  private static findPawnAttacks(
+    board: BoardInfo,
+    mover: PieceInfo,
+    current: RVector2,
+    path: ReadonlyArray<RVector2>,
+    captured: ReadonlyArray<PieceInfo>,
+    moves: Move[],
+  ) {
+    let extended = false;
+
     for (const direction of this.cardinalDirections) {
-      const pos = piece.pos.clone();
+      const victim = board.getCell(this.step(current, direction));
+      const landing = this.step(current, direction, 2);
 
-      pos.add(direction);
+      if (!this.isCapturable(victim, mover, captured)) {
+        continue;
+      }
 
-      const cell1 = board.getCell(pos);
+      if (!this.isFreeForLanding(board.getCell(landing), mover)) {
+        continue;
+      }
 
-      pos.add(direction);
+      extended = true;
 
-      const cell2 = board.getCell(pos);
+      this.findPawnAttacks(
+        board,
+        mover,
+        landing,
+        [...path, landing],
+        [...captured, victim],
+        moves,
+      );
+    }
 
-      if (
-        cell1 !== WallCell &&
-        cell1 !== null &&
-        cell1.isWhite !== piece.isWhite &&
-        cell2 === null
-      ) {
-        return true;
+    if (extended) {
+      return;
+    }
+
+    // The chain is finished. It only becomes a move if it captured at
+    // least one piece - otherwise the piece simply cannot attack.
+    if (captured.length > 0) {
+      moves.push(new Move([...path], [...captured]));
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // King captures
+  // -----------------------------------------------------------------------
+
+  /**
+   * Adds every capture chain of a king, found by depth-first search.
+   */
+  private static addKingAttackMoves(
+    board: BoardInfo,
+    moves: Move[],
+    piece: PieceInfo,
+  ) {
+    const origin = piece.pos.clone();
+
+    for (const direction of this.cardinalDirections) {
+      const jump = this.findKingJump(board, origin, direction, piece, []);
+
+      if (jump === null) {
+        continue;
+      }
+
+      // The first jump always leads straight away from the origin, so the
+      // path needs no waypoint for it - the landing square lies on the
+      // line the king is now following.
+      this.findKingAttacks(
+        board,
+        piece,
+        jump.landing,
+        direction,
+        [origin],
+        [jump.enemy],
+        moves,
+      );
+    }
+  }
+
+  /**
+   * Extends a king capture chain that has just jumped in `lastDirection`
+   * and landed on `current`.
+   *
+   * After every jump the king may keep sliding forward along the jump
+   * direction (never backwards - the piece it just captured is in the
+   * way). From each square of that slide it can turn 90 degrees and jump
+   * perpendicular to the line, and at the end of the slide it can jump
+   * straight ahead over the piece blocking the line.
+   *
+   * If no such continuation exists anywhere along the slide, the chain is
+   * finished and the king may stop on any square of the slide - capturing
+   * is mandatory, so while a continuation exists it must be followed.
+   *
+   * @param path     the trajectory so far: origin and turning squares
+   * @param captured every enemy jumped over so far, in jump order
+   */
+  private static findKingAttacks(
+    board: BoardInfo,
+    mover: PieceInfo,
+    current: RVector2,
+    lastDirection: RVector2,
+    path: ReadonlyArray<RVector2>,
+    captured: ReadonlyArray<PieceInfo>,
+    moves: Move[],
+  ) {
+    // Every square the king can still advance along its last jump
+    // direction, starting with the one it stands on.
+    const slide = this.slideForward(board, current, lastDirection, mover);
+    const lastSquare = slide[slide.length - 1];
+
+    // Collect every way the chain can continue, in generation order.
+    const continuations: KingContinuation[] = [];
+
+    // Turn 90 degrees from any square of the slide and jump sideways.
+    for (const square of slide) {
+      for (const direction of this.cardinalDirections) {
+        if (direction === lastDirection ||
+          this.areOpposite(direction, lastDirection)) {
+          continue;
+        }
+
+        const jump = this.findKingJump(
+          board,
+          square,
+          direction,
+          mover,
+          captured,
+        );
+
+        if (jump !== null) {
+          continuations.push({
+            corner: square.clone(),
+            enemy: jump.enemy,
+            landing: jump.landing,
+            direction,
+          });
+        }
       }
     }
 
-    return false;
-  }
+    // Or jump straight ahead over the piece that blocks the slide.
+    const blocker = board.getCell(this.step(lastSquare, lastDirection));
+    const landingBehind = this.step(lastSquare, lastDirection, 2);
 
-  private static kingHasAttackMoves(
-    board: BoardInfo,
-    piece: PieceInfo,
-  ): boolean {
-    for (const direction of this.cardinalDirections) {
-      const pos = piece.pos.clone();
+    if (this.isCapturable(blocker, mover, captured) &&
+      this.isFreeForLanding(board.getCell(landingBehind), mover)) {
+      continuations.push({
+        corner: null,
+        enemy: blocker,
+        landing: landingBehind,
+        direction: lastDirection,
+      });
+    }
 
-      let cell1: PieceInfo | null | Wall = null;
-
-      do {
-        pos.add(direction);
-        cell1 = board.getCell(pos);
-      } while (cell1 === null);
-
-      pos.add(direction);
-
-      const cell2 = board.getCell(pos);
-
-      if (
-        cell1 !== WallCell &&
-        cell1 !== null &&
-        cell1.isWhite !== piece.isWhite &&
-        cell2 === null
-      ) {
-        return true;
+    if (continuations.length === 0) {
+      // Nothing left to capture anywhere along the slide: the king may
+      // stop on any of its squares, the one it stands on included.
+      for (const stop of slide) {
+        moves.push(new Move([...path, stop], [...captured]));
       }
+
+      return;
     }
 
-    return false;
+    for (const continuation of continuations) {
+      // A straight jump adds no waypoint: it lies on the segment between
+      // the previous waypoint and wherever the king stops next.
+      const nextPath =
+        continuation.corner === null
+          ? path
+          : [...path, continuation.corner];
+
+      this.findKingAttacks(
+        board,
+        mover,
+        continuation.landing,
+        continuation.direction,
+        nextPath,
+        [...captured, continuation.enemy],
+        moves,
+      );
+    }
   }
 
-  public static hasAttackMoves(board: BoardInfo, piece: PieceInfo): boolean {
-    if (piece.isPromoted) {
-      return this.kingHasAttackMoves(board, piece);
+  /**
+   * Lists the squares of a king's forward slide, near to far: the square
+   * it stands on plus every empty square along `direction` up to the first
+   * blocker. The mover's own origin square counts as empty because the
+   * king has left it, so a slide may cross it.
+   */
+  private static slideForward(
+    board: BoardInfo,
+    from: RVector2,
+    direction: RVector2,
+    mover: PieceInfo,
+  ): Vector2[] {
+    const squares: Vector2[] = [from.clone()];
+
+    let next = this.step(squares[0], direction);
+
+    while (this.isFreeForLanding(board.getCell(next), mover)) {
+      squares.push(next);
+
+      next = this.step(next, direction);
     }
 
-    return this.pawnHasAttackMoves(board, piece);
+    return squares;
+  }
+
+  /**
+   * Looks for a single king jump along `direction`: slide over empty
+   * squares, then jump over the first piece in the way - if it is an enemy
+   * that this chain has not captured yet and the square directly behind it
+   * is free.
+   * @returns the jump, or null if there is none.
+   */
+  private static findKingJump(
+    board: BoardInfo,
+    from: RVector2,
+    direction: RVector2,
+    mover: PieceInfo,
+    captured: ReadonlyArray<PieceInfo>,
+  ): KingJump | null {
+    let target = this.step(from, direction);
+
+    while (this.isFreeForLanding(board.getCell(target), mover)) {
+      target = this.step(target, direction);
+    }
+
+    // The first piece (or wall) that blocks the slide.
+    const blocker = board.getCell(target);
+
+    if (!this.isCapturable(blocker, mover, captured)) {
+      return null;
+    }
+
+    const landing = this.step(target, direction);
+
+    if (!this.isFreeForLanding(board.getCell(landing), mover)) {
+      return null;
+    }
+
+    return { enemy: blocker, landing };
+  }
+
+  // -----------------------------------------------------------------------
+  // Small helpers
+  // -----------------------------------------------------------------------
+
+  /**
+   * @returns a new position `distance` squares away from `from` along
+   * `direction`.
+   */
+  private static step(
+    from: RVector2,
+    direction: RVector2,
+    distance = 1,
+  ): Vector2 {
+    return new Vector2(
+      from.x + direction.x * distance,
+      from.y + direction.y * distance,
+    );
+  }
+
+  /** @returns whether two directions point exactly opposite ways. */
+  private static areOpposite(a: RVector2, b: RVector2): boolean {
+    return a.x === -b.x && a.y === -b.y;
+  }
+
+  /** @returns whether the cell holds a piece of the opposing color. */
+  private static isEnemyOf(
+    cell: PieceInfo | Wall | null,
+    mover: PieceInfo,
+  ): cell is PieceInfo {
+    return cell !== null && cell !== WallCell && cell.isWhite !== mover.isWhite;
+  }
+
+  /**
+   * @returns whether the piece in the cell can be jumped over: it must be
+   * an enemy that this chain has not captured yet.
+   */
+  private static isCapturable(
+    cell: PieceInfo | Wall | null,
+    mover: PieceInfo,
+    captured: ReadonlyArray<PieceInfo>,
+  ): cell is PieceInfo {
+    return this.isEnemyOf(cell, mover) && !captured.includes(cell);
+  }
+
+  /**
+   * @returns whether a piece may land on the cell: it must be empty, or
+   * hold the mover itself. During a capture chain the mover is still
+   * standing on its origin square as far as the board is concerned, but it
+   * has conceptually left it, so chains may cross or end on it.
+   */
+  private static isFreeForLanding(
+    cell: PieceInfo | Wall | null,
+    mover: PieceInfo,
+  ): boolean {
+    return cell === null || cell === mover;
+  }
+
+  /**
+   * @returns whether the cell holds a plain pawn of the mover's color. Only
+   * plain pawns may be jumped over in a linear move; kings block the way.
+   */
+  private static isFriendlyPawn(
+    cell: PieceInfo | Wall | null,
+    mover: PieceInfo,
+  ): boolean {
+    return (
+      cell !== null &&
+      cell !== WallCell &&
+      cell.isWhite === mover.isWhite &&
+      !cell.isPromoted
+    );
   }
 }
